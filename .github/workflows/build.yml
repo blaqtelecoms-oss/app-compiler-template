@@ -1205,10 +1205,21 @@ jobs:
           
             var DOWNLOAD = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|txt|rtf|apk|ipa|dmg|pkg|exe|msi|appimage|deb|rpm|mp3|mp4|m4a|mov|avi|mkv|wav|flac|png|jpe?g|gif|webp|bmp|svg|epub|iso|bin)$/i;
           
-            function send(url) {
+            /** The native downloader on this platform, if the installer has one. */
+            function deliver(url, name) {
               try {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.myappsDownloads) {
-                  window.webkit.messageHandlers.myappsDownloads.postMessage(url);
+                var android = window.MyAppsDownloadsBridge;
+                if (android && typeof android.save === 'function') {
+                  android.save(url, name || '', navigator.userAgent || '');
+                  return true;
+                }
+                var handlers = window.webkit && window.webkit.messageHandlers;
+                if (handlers && handlers.myappsDownloads) {
+                  handlers.myappsDownloads.postMessage(JSON.stringify({
+                    url: url,
+                    name: name || '',
+                    userAgent: navigator.userAgent || ''
+                  }));
                   return true;
                 }
               } catch (error) {
@@ -1217,8 +1228,57 @@ jobs:
               return false;
             }
           
+            function toDataUrl(blob, done) {
+              try {
+                var reader = new FileReader();
+                reader.onload = function () { done(String(reader.result || '')); };
+                reader.onerror = function () { done(''); };
+                reader.readAsDataURL(blob);
+              } catch (error) {
+                done('');
+              }
+            }
+          
+            /**
+             * Hands a file to the native side. A plain link goes straight through, while
+             * a file the page built in the browser (blob:) is read into data first,
+             * because the platform downloader cannot fetch a blob address.
+             */
+            function save(href, name) {
+              if (/^data:/i.test(href)) return deliver(href, name);
+              if (/^blob:/i.test(href)) {
+                try {
+                  fetch(href)
+                    .then(function (response) { return response.blob(); })
+                    .then(function (blob) {
+                      toDataUrl(blob, function (data) {
+                        if (data) deliver(data, name || 'download');
+                      });
+                    })
+                    .catch(function () {});
+                  return true;
+                } catch (error) {
+                  return false;
+                }
+              }
+              if (/^https?:/i.test(href)) return deliver(href, name);
+              return false;
+            }
+          
+            function fileName(anchor, href) {
+              var name = anchor.getAttribute('download');
+              if (name) return name;
+              try {
+                return decodeURIComponent(new URL(href, window.location.href).pathname.split('/').pop() || '');
+              } catch (error) {
+                return '';
+              }
+            }
+          
             function isDownload(anchor, href) {
               if (anchor.hasAttribute('download')) return true;
+              if (/^blob:/i.test(href)) return true;
+              if (/^data:/i.test(href)) return false;
               try {
                 return DOWNLOAD.test(new URL(href, window.location.href).pathname);
               } catch (error) {
@@ -1232,12 +1292,11 @@ jobs:
               var anchor = node.closest('a[href]');
               if (!anchor) return;
               var href = anchor.href;
-              if (!/^https?:/i.test(href)) return;
-              if (isDownload(anchor, href) && send(href)) {
+              if (isDownload(anchor, href) && save(href, fileName(anchor, href))) {
                 event.preventDefault();
                 return;
               }
-              if (anchor.target && anchor.target !== '_self') {
+              if (anchor.target && anchor.target !== '_self' && /^https?:/i.test(href)) {
                 event.preventDefault();
                 window.location.href = href;
               }
@@ -1245,9 +1304,10 @@ jobs:
           
             var open = window.open;
             window.open = function (url) {
-              if (url && /^https?:/i.test(String(url))) {
-                if (send(String(url))) return window;
-                window.location.href = String(url);
+              var href = String(url || '');
+              if (href && DOWNLOAD.test(href) && save(href, '')) return window;
+              if (href && /^https?:/i.test(href)) {
+                window.location.href = href;
                 return window;
               }
               return open ? open.apply(window, arguments) : null;
@@ -1264,7 +1324,7 @@ jobs:
               var badge = document.createElement('div');
               badge.id = 'myapps-watermark';
               badge.setAttribute('role', 'note');
-              badge.textContent = 'Built with MyApps Converter';
+              badge.textContent = 'Built with staxcraft studio';
               badge.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
                 'z-index:2147483647;pointer-events:none;padding:5px 11px;border-radius:999px;' +
                 'background:rgba(15,17,24,0.78);color:#fff;font:600 11px/1.2 -apple-system,BlinkMacSystemFont,' +
@@ -1338,15 +1398,23 @@ jobs:
                 'package ' + packageName + ';',
                 '',
                 'import android.app.DownloadManager;',
+                'import android.content.ContentValues;',
                 'import android.content.Context;',
                 'import android.net.Uri;',
+                'import android.os.Build;',
                 'import android.os.Environment;',
+                'import android.provider.MediaStore;',
+                'import android.util.Base64;',
                 'import android.webkit.CookieManager;',
                 'import android.webkit.DownloadListener;',
                 'import android.webkit.URLUtil;',
                 'import android.widget.Toast;',
                 'import java.io.ByteArrayOutputStream;',
+                'import java.io.File;',
+                'import java.io.FileOutputStream;',
                 'import java.io.InputStream;',
+                'import java.io.OutputStream;',
+                'import java.net.URLDecoder;',
                 'import java.nio.charset.StandardCharsets;',
                 '',
                 '/** Saves files opened in the app browser into the device Downloads folder. */',
@@ -1372,27 +1440,160 @@ jobs:
                 '',
                 '    @Override',
                 '    public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {',
-                '        if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {',
-                '            Toast.makeText(context, "This download could not be started.", Toast.LENGTH_SHORT).show();',
+                '        save(url, URLUtil.guessFileName(url, contentDisposition, mimeType), userAgent);',
+                '    }',
+                '',
+                '    /** Saves one file: a link through the platform downloader, or a page-built file from its data. */',
+                '    public void save(final String url, final String name, final String userAgent) {',
+                '        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                saveNow(url, name, userAgent);',
+                '            }',
+                '        });',
+                '    }',
+                '',
+                '    private void saveNow(String url, String name, String userAgent) {',
+                '        if (url == null || url.isEmpty()) return;',
+                '        if (url.startsWith("data:")) {',
+                '            saveData(url, name);',
+                '            return;',
+                '        }',
+                '        if (!url.startsWith("http://") && !url.startsWith("https://")) {',
+                '            toast("This download could not be started.");',
                 '            return;',
                 '        }',
                 '        try {',
+                '            String fileName = cleanName(name);',
                 '            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));',
-                '            if (mimeType != null) request.setMimeType(mimeType);',
                 '            String cookies = CookieManager.getInstance().getCookie(url);',
                 '            if (cookies != null) request.addRequestHeader("Cookie", cookies);',
-                '            if (userAgent != null) request.addRequestHeader("User-Agent", userAgent);',
-                '            String name = URLUtil.guessFileName(url, contentDisposition, mimeType);',
-                '            request.setTitle(name);',
+                '            if (userAgent != null && !userAgent.isEmpty()) request.addRequestHeader("User-Agent", userAgent);',
+                '            request.setTitle(fileName);',
                 '            request.setDescription("Saved to Downloads");',
                 '            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);',
-                '            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);',
+                '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {',
+                '                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);',
+                '            } else {',
+                '                // Older Androids need the public folder permission; the app folder never does.',
+                '                request.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName);',
+                '            }',
                 '            DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);',
                 '            manager.enqueue(request);',
-                '            Toast.makeText(context, "Saving " + name + " to Downloads", Toast.LENGTH_SHORT).show();',
+                '            toast("Saving " + fileName + " to Downloads");',
                 '        } catch (Exception error) {',
-                '            Toast.makeText(context, "The download could not be saved.", Toast.LENGTH_LONG).show();',
+                '            toast("The download could not be saved.");',
                 '        }',
+                '    }',
+                '',
+                '    /** A file the page built in the browser arrives as a data: address. */',
+                '    private void saveData(final String dataUrl, final String name) {',
+                '        new Thread(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                saveDataNow(dataUrl, name);',
+                '            }',
+                '        }).start();',
+                '    }',
+                '',
+                '    private void saveDataNow(String dataUrl, String name) {',
+                '        try {',
+                '            int comma = dataUrl.indexOf(",");',
+                '            if (comma < 0) throw new IllegalArgumentException("no payload");',
+                '            String meta = dataUrl.substring(5, comma);',
+                '            String payload = dataUrl.substring(comma + 1);',
+                '            byte[] bytes = meta.endsWith(";base64")',
+                '                ? Base64.decode(payload, Base64.DEFAULT)',
+                '                : URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);',
+                '            write(cleanName(name), meta.split(";")[0], bytes);',
+                '        } catch (Exception error) {',
+                '            toast("The download could not be saved.");',
+                '        }',
+                '    }',
+                '',
+                '    private void write(String fileName, String mimeType, byte[] bytes) {',
+                '        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {',
+                '            try {',
+                '                ContentValues values = new ContentValues();',
+                '                values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);',
+                '                if (mimeType != null && !mimeType.isEmpty()) values.put(MediaStore.Downloads.MIME_TYPE, mimeType);',
+                '                values.put(MediaStore.Downloads.IS_PENDING, 1);',
+                '                Uri target = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);',
+                '                if (target == null) throw new IllegalStateException("no target");',
+                '                OutputStream out = context.getContentResolver().openOutputStream(target);',
+                '                if (out == null) throw new IllegalStateException("no stream");',
+                '                try {',
+                '                    out.write(bytes);',
+                '                } finally {',
+                '                    out.close();',
+                '                }',
+                '                values.clear();',
+                '                values.put(MediaStore.Downloads.IS_PENDING, 0);',
+                '                context.getContentResolver().update(target, values, null, null);',
+                '                toast("Saved " + fileName + " to Downloads");',
+                '                return;',
+                '            } catch (Exception error) {',
+                '                // Falls through to the app own folder below.',
+                '            }',
+                '        }',
+                '        try {',
+                '            File folder = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);',
+                '            if (folder == null) folder = context.getFilesDir();',
+                '            if (!folder.exists() && !folder.mkdirs()) throw new IllegalStateException("no folder");',
+                '            File target = new File(folder, fileName);',
+                '            FileOutputStream out = new FileOutputStream(target);',
+                '            try {',
+                '                out.write(bytes);',
+                '            } finally {',
+                '                out.close();',
+                '            }',
+                '            toast("Saved " + fileName + " in this app files");',
+                '        } catch (Exception error) {',
+                '            toast("The download could not be saved.");',
+                '        }',
+                '    }',
+                '',
+                '    /** Keeps the saved file name to one safe path segment. */',
+                '    private String cleanName(String name) {',
+                '        String value = name == null ? "" : name.trim();',
+                '        value = value.replaceAll("[/:*?\\"<>|]", "_");',
+                '        if (value.isEmpty() || value.equals(".") || value.equals("..")) return "download";',
+                '        return value;',
+                '    }',
+                '',
+                '    private void toast(final String message) {',
+                '        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                Toast.makeText(context, message, Toast.LENGTH_SHORT).show();',
+                '            }',
+                '        });',
+                '    }',
+                '}',
+                '',
+              ].join('\n')
+            );
+          
+            // The page runtime hands generated files (blob: and data: addresses) here.
+            fs.writeFileSync(
+              path.join(folder, 'MyAppsDownloadsBridge.java'),
+              [
+                'package ' + packageName + ';',
+                '',
+                'import android.content.Context;',
+                'import android.webkit.JavascriptInterface;',
+                '',
+                '/** Handed to the page so a file the site builds in the browser is saved too. */',
+                'public class MyAppsDownloadsBridge {',
+                '    private final MyAppsDownloads downloads;',
+                '',
+                '    public MyAppsDownloadsBridge(Context context) {',
+                '        this.downloads = new MyAppsDownloads(context);',
+                '    }',
+                '',
+                '    @JavascriptInterface',
+                '    public void save(String url, String name, String userAgent) {',
+                '        downloads.save(url, name, userAgent);',
                 '    }',
                 '}',
                 '',
@@ -1401,10 +1602,14 @@ jobs:
           
             if (!source.includes(MARKER)) {
               const setup = [
-                '    // ' + MARKER + ': links stay in this WebView and files save to Downloads.',
+                '    // ' + MARKER + ': links stay in this WebView, files save to Downloads and sign-ins stick.',
                 '    android.webkit.WebView myappsWebView = getBridge().getWebView();',
                 '    if (myappsWebView != null) {',
                 '      myappsWebView.getSettings().setSupportMultipleWindows(false);',
+                '      android.webkit.CookieManager myappsCookies = android.webkit.CookieManager.getInstance();',
+                '      myappsCookies.setAcceptCookie(true);',
+                '      myappsCookies.setAcceptThirdPartyCookies(myappsWebView, true);',
+                '      myappsWebView.addJavascriptInterface(new MyAppsDownloadsBridge(this), "MyAppsDownloadsBridge");',
                 '      myappsWebView.setDownloadListener(new MyAppsDownloads(this));',
                 '      final String myappsScript = MyAppsDownloads.readBrowserScript(this);',
                 '      if (myappsScript != null) {',
@@ -1412,6 +1617,7 @@ jobs:
                 '          @Override',
                 '          public void onPageLoaded(android.webkit.WebView view) {',
                 '            view.evaluateJavascript(myappsScript, null);',
+                '            android.webkit.CookieManager.getInstance().flush();',
                 '          }',
                 '        });',
                 '      }',
@@ -1491,12 +1697,55 @@ jobs:
                 '  }',
                 '',
                 '  public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {',
-                '    guard message.name == "myappsDownloads", let text = message.body as? String, let url = URL(string: text) else { return }',
-                '    let name = url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent',
+                '    guard message.name == "myappsDownloads", let text = message.body as? String else { return }',
+                '    var link = text',
+                '    var requested = ""',
+                '    if let data = text.data(using: .utf8), let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {',
+                '      link = payload["url"] as? String ?? ""',
+                '      requested = payload["name"] as? String ?? ""',
+                '    }',
+                '    if link.hasPrefix("data:") {',
+                '      save(dataUrl: link, name: requested)',
+                '      return',
+                '    }',
+                '    guard let url = URL(string: link) else { return }',
+                '    let name = safeName(requested.isEmpty ? url.lastPathComponent : requested)',
                 '    show(title: "Downloading", message: name)',
                 '    let task = downloadSession.downloadTask(with: url)',
                 '    task.taskDescription = name',
                 '    task.resume()',
+                '  }',
+                '',
+                '  private func safeName(_ name: String) -> String {',
+                '    let cleaned = name.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)',
+                '    return cleaned.isEmpty ? "download" : cleaned',
+                '  }',
+                '',
+                '  /** Saves a file the page built in the browser from its data: address. */',
+                '  private func save(dataUrl: String, name: String) {',
+                '    guard let comma = dataUrl.firstIndex(of: ",") else {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '      return',
+                '    }',
+                '    let meta = String(dataUrl[dataUrl.index(dataUrl.startIndex, offsetBy: 5)..<comma])',
+                '    let payload = String(dataUrl[dataUrl.index(after: comma)...])',
+                '    var bytes: Data? = nil',
+                '    if meta.hasSuffix(";base64") {',
+                '      bytes = Data(base64Encoded: payload)',
+                '    } else if let decoded = payload.removingPercentEncoding {',
+                '      bytes = decoded.data(using: .utf8)',
+                '    }',
+                '    guard let content = bytes, let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '      return',
+                '    }',
+                '    let fileName = safeName(name)',
+                '    do {',
+                '      try content.write(to: folder.appendingPathComponent(fileName), options: .atomic)',
+                '      finish(title: "Download complete", message: fileName + " is saved in the Files app.")',
+                '    } catch {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '    }',
                 '  }',
                 '',
                 '  private func show(title: String, message: String) {',
@@ -1758,7 +2007,8 @@ jobs:
           
             // A capability switched on for the app is asked for the first time the app
             // opens, so the selection is a real device prompt and not only a line in the
-            // manifest. It is asked once per install; a refusal is never repeated.
+            // manifest. It is asked once per build of the app; a permission that is
+            // already granted never shows a dialog again.
             var ASKED_KEY = 'myappsPermissionsAsked';
             // A new build of the app asks once more, so a permission that was refused (or
             // an app installed over an older build) is offered again on the update.
@@ -3155,10 +3405,21 @@ jobs:
           
             var DOWNLOAD = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|txt|rtf|apk|ipa|dmg|pkg|exe|msi|appimage|deb|rpm|mp3|mp4|m4a|mov|avi|mkv|wav|flac|png|jpe?g|gif|webp|bmp|svg|epub|iso|bin)$/i;
           
-            function send(url) {
+            /** The native downloader on this platform, if the installer has one. */
+            function deliver(url, name) {
               try {
-                if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.myappsDownloads) {
-                  window.webkit.messageHandlers.myappsDownloads.postMessage(url);
+                var android = window.MyAppsDownloadsBridge;
+                if (android && typeof android.save === 'function') {
+                  android.save(url, name || '', navigator.userAgent || '');
+                  return true;
+                }
+                var handlers = window.webkit && window.webkit.messageHandlers;
+                if (handlers && handlers.myappsDownloads) {
+                  handlers.myappsDownloads.postMessage(JSON.stringify({
+                    url: url,
+                    name: name || '',
+                    userAgent: navigator.userAgent || ''
+                  }));
                   return true;
                 }
               } catch (error) {
@@ -3167,8 +3428,57 @@ jobs:
               return false;
             }
           
+            function toDataUrl(blob, done) {
+              try {
+                var reader = new FileReader();
+                reader.onload = function () { done(String(reader.result || '')); };
+                reader.onerror = function () { done(''); };
+                reader.readAsDataURL(blob);
+              } catch (error) {
+                done('');
+              }
+            }
+          
+            /**
+             * Hands a file to the native side. A plain link goes straight through, while
+             * a file the page built in the browser (blob:) is read into data first,
+             * because the platform downloader cannot fetch a blob address.
+             */
+            function save(href, name) {
+              if (/^data:/i.test(href)) return deliver(href, name);
+              if (/^blob:/i.test(href)) {
+                try {
+                  fetch(href)
+                    .then(function (response) { return response.blob(); })
+                    .then(function (blob) {
+                      toDataUrl(blob, function (data) {
+                        if (data) deliver(data, name || 'download');
+                      });
+                    })
+                    .catch(function () {});
+                  return true;
+                } catch (error) {
+                  return false;
+                }
+              }
+              if (/^https?:/i.test(href)) return deliver(href, name);
+              return false;
+            }
+          
+            function fileName(anchor, href) {
+              var name = anchor.getAttribute('download');
+              if (name) return name;
+              try {
+                return decodeURIComponent(new URL(href, window.location.href).pathname.split('/').pop() || '');
+              } catch (error) {
+                return '';
+              }
+            }
+          
             function isDownload(anchor, href) {
               if (anchor.hasAttribute('download')) return true;
+              if (/^blob:/i.test(href)) return true;
+              if (/^data:/i.test(href)) return false;
               try {
                 return DOWNLOAD.test(new URL(href, window.location.href).pathname);
               } catch (error) {
@@ -3182,12 +3492,11 @@ jobs:
               var anchor = node.closest('a[href]');
               if (!anchor) return;
               var href = anchor.href;
-              if (!/^https?:/i.test(href)) return;
-              if (isDownload(anchor, href) && send(href)) {
+              if (isDownload(anchor, href) && save(href, fileName(anchor, href))) {
                 event.preventDefault();
                 return;
               }
-              if (anchor.target && anchor.target !== '_self') {
+              if (anchor.target && anchor.target !== '_self' && /^https?:/i.test(href)) {
                 event.preventDefault();
                 window.location.href = href;
               }
@@ -3195,9 +3504,10 @@ jobs:
           
             var open = window.open;
             window.open = function (url) {
-              if (url && /^https?:/i.test(String(url))) {
-                if (send(String(url))) return window;
-                window.location.href = String(url);
+              var href = String(url || '');
+              if (href && DOWNLOAD.test(href) && save(href, '')) return window;
+              if (href && /^https?:/i.test(href)) {
+                window.location.href = href;
                 return window;
               }
               return open ? open.apply(window, arguments) : null;
@@ -3214,7 +3524,7 @@ jobs:
               var badge = document.createElement('div');
               badge.id = 'myapps-watermark';
               badge.setAttribute('role', 'note');
-              badge.textContent = 'Built with MyApps Converter';
+              badge.textContent = 'Built with staxcraft studio';
               badge.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);' +
                 'z-index:2147483647;pointer-events:none;padding:5px 11px;border-radius:999px;' +
                 'background:rgba(15,17,24,0.78);color:#fff;font:600 11px/1.2 -apple-system,BlinkMacSystemFont,' +
@@ -3288,15 +3598,23 @@ jobs:
                 'package ' + packageName + ';',
                 '',
                 'import android.app.DownloadManager;',
+                'import android.content.ContentValues;',
                 'import android.content.Context;',
                 'import android.net.Uri;',
+                'import android.os.Build;',
                 'import android.os.Environment;',
+                'import android.provider.MediaStore;',
+                'import android.util.Base64;',
                 'import android.webkit.CookieManager;',
                 'import android.webkit.DownloadListener;',
                 'import android.webkit.URLUtil;',
                 'import android.widget.Toast;',
                 'import java.io.ByteArrayOutputStream;',
+                'import java.io.File;',
+                'import java.io.FileOutputStream;',
                 'import java.io.InputStream;',
+                'import java.io.OutputStream;',
+                'import java.net.URLDecoder;',
                 'import java.nio.charset.StandardCharsets;',
                 '',
                 '/** Saves files opened in the app browser into the device Downloads folder. */',
@@ -3322,27 +3640,160 @@ jobs:
                 '',
                 '    @Override',
                 '    public void onDownloadStart(String url, String userAgent, String contentDisposition, String mimeType, long contentLength) {',
-                '        if (url == null || !(url.startsWith("http://") || url.startsWith("https://"))) {',
-                '            Toast.makeText(context, "This download could not be started.", Toast.LENGTH_SHORT).show();',
+                '        save(url, URLUtil.guessFileName(url, contentDisposition, mimeType), userAgent);',
+                '    }',
+                '',
+                '    /** Saves one file: a link through the platform downloader, or a page-built file from its data. */',
+                '    public void save(final String url, final String name, final String userAgent) {',
+                '        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                saveNow(url, name, userAgent);',
+                '            }',
+                '        });',
+                '    }',
+                '',
+                '    private void saveNow(String url, String name, String userAgent) {',
+                '        if (url == null || url.isEmpty()) return;',
+                '        if (url.startsWith("data:")) {',
+                '            saveData(url, name);',
+                '            return;',
+                '        }',
+                '        if (!url.startsWith("http://") && !url.startsWith("https://")) {',
+                '            toast("This download could not be started.");',
                 '            return;',
                 '        }',
                 '        try {',
+                '            String fileName = cleanName(name);',
                 '            DownloadManager.Request request = new DownloadManager.Request(Uri.parse(url));',
-                '            if (mimeType != null) request.setMimeType(mimeType);',
                 '            String cookies = CookieManager.getInstance().getCookie(url);',
                 '            if (cookies != null) request.addRequestHeader("Cookie", cookies);',
-                '            if (userAgent != null) request.addRequestHeader("User-Agent", userAgent);',
-                '            String name = URLUtil.guessFileName(url, contentDisposition, mimeType);',
-                '            request.setTitle(name);',
+                '            if (userAgent != null && !userAgent.isEmpty()) request.addRequestHeader("User-Agent", userAgent);',
+                '            request.setTitle(fileName);',
                 '            request.setDescription("Saved to Downloads");',
                 '            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);',
-                '            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);',
+                '            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {',
+                '                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);',
+                '            } else {',
+                '                // Older Androids need the public folder permission; the app folder never does.',
+                '                request.setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, fileName);',
+                '            }',
                 '            DownloadManager manager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);',
                 '            manager.enqueue(request);',
-                '            Toast.makeText(context, "Saving " + name + " to Downloads", Toast.LENGTH_SHORT).show();',
+                '            toast("Saving " + fileName + " to Downloads");',
                 '        } catch (Exception error) {',
-                '            Toast.makeText(context, "The download could not be saved.", Toast.LENGTH_LONG).show();',
+                '            toast("The download could not be saved.");',
                 '        }',
+                '    }',
+                '',
+                '    /** A file the page built in the browser arrives as a data: address. */',
+                '    private void saveData(final String dataUrl, final String name) {',
+                '        new Thread(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                saveDataNow(dataUrl, name);',
+                '            }',
+                '        }).start();',
+                '    }',
+                '',
+                '    private void saveDataNow(String dataUrl, String name) {',
+                '        try {',
+                '            int comma = dataUrl.indexOf(",");',
+                '            if (comma < 0) throw new IllegalArgumentException("no payload");',
+                '            String meta = dataUrl.substring(5, comma);',
+                '            String payload = dataUrl.substring(comma + 1);',
+                '            byte[] bytes = meta.endsWith(";base64")',
+                '                ? Base64.decode(payload, Base64.DEFAULT)',
+                '                : URLDecoder.decode(payload, "UTF-8").getBytes(StandardCharsets.UTF_8);',
+                '            write(cleanName(name), meta.split(";")[0], bytes);',
+                '        } catch (Exception error) {',
+                '            toast("The download could not be saved.");',
+                '        }',
+                '    }',
+                '',
+                '    private void write(String fileName, String mimeType, byte[] bytes) {',
+                '        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {',
+                '            try {',
+                '                ContentValues values = new ContentValues();',
+                '                values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);',
+                '                if (mimeType != null && !mimeType.isEmpty()) values.put(MediaStore.Downloads.MIME_TYPE, mimeType);',
+                '                values.put(MediaStore.Downloads.IS_PENDING, 1);',
+                '                Uri target = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);',
+                '                if (target == null) throw new IllegalStateException("no target");',
+                '                OutputStream out = context.getContentResolver().openOutputStream(target);',
+                '                if (out == null) throw new IllegalStateException("no stream");',
+                '                try {',
+                '                    out.write(bytes);',
+                '                } finally {',
+                '                    out.close();',
+                '                }',
+                '                values.clear();',
+                '                values.put(MediaStore.Downloads.IS_PENDING, 0);',
+                '                context.getContentResolver().update(target, values, null, null);',
+                '                toast("Saved " + fileName + " to Downloads");',
+                '                return;',
+                '            } catch (Exception error) {',
+                '                // Falls through to the app own folder below.',
+                '            }',
+                '        }',
+                '        try {',
+                '            File folder = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);',
+                '            if (folder == null) folder = context.getFilesDir();',
+                '            if (!folder.exists() && !folder.mkdirs()) throw new IllegalStateException("no folder");',
+                '            File target = new File(folder, fileName);',
+                '            FileOutputStream out = new FileOutputStream(target);',
+                '            try {',
+                '                out.write(bytes);',
+                '            } finally {',
+                '                out.close();',
+                '            }',
+                '            toast("Saved " + fileName + " in this app files");',
+                '        } catch (Exception error) {',
+                '            toast("The download could not be saved.");',
+                '        }',
+                '    }',
+                '',
+                '    /** Keeps the saved file name to one safe path segment. */',
+                '    private String cleanName(String name) {',
+                '        String value = name == null ? "" : name.trim();',
+                '        value = value.replaceAll("[/:*?\\"<>|]", "_");',
+                '        if (value.isEmpty() || value.equals(".") || value.equals("..")) return "download";',
+                '        return value;',
+                '    }',
+                '',
+                '    private void toast(final String message) {',
+                '        new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {',
+                '            @Override',
+                '            public void run() {',
+                '                Toast.makeText(context, message, Toast.LENGTH_SHORT).show();',
+                '            }',
+                '        });',
+                '    }',
+                '}',
+                '',
+              ].join('\n')
+            );
+          
+            // The page runtime hands generated files (blob: and data: addresses) here.
+            fs.writeFileSync(
+              path.join(folder, 'MyAppsDownloadsBridge.java'),
+              [
+                'package ' + packageName + ';',
+                '',
+                'import android.content.Context;',
+                'import android.webkit.JavascriptInterface;',
+                '',
+                '/** Handed to the page so a file the site builds in the browser is saved too. */',
+                'public class MyAppsDownloadsBridge {',
+                '    private final MyAppsDownloads downloads;',
+                '',
+                '    public MyAppsDownloadsBridge(Context context) {',
+                '        this.downloads = new MyAppsDownloads(context);',
+                '    }',
+                '',
+                '    @JavascriptInterface',
+                '    public void save(String url, String name, String userAgent) {',
+                '        downloads.save(url, name, userAgent);',
                 '    }',
                 '}',
                 '',
@@ -3351,10 +3802,14 @@ jobs:
           
             if (!source.includes(MARKER)) {
               const setup = [
-                '    // ' + MARKER + ': links stay in this WebView and files save to Downloads.',
+                '    // ' + MARKER + ': links stay in this WebView, files save to Downloads and sign-ins stick.',
                 '    android.webkit.WebView myappsWebView = getBridge().getWebView();',
                 '    if (myappsWebView != null) {',
                 '      myappsWebView.getSettings().setSupportMultipleWindows(false);',
+                '      android.webkit.CookieManager myappsCookies = android.webkit.CookieManager.getInstance();',
+                '      myappsCookies.setAcceptCookie(true);',
+                '      myappsCookies.setAcceptThirdPartyCookies(myappsWebView, true);',
+                '      myappsWebView.addJavascriptInterface(new MyAppsDownloadsBridge(this), "MyAppsDownloadsBridge");',
                 '      myappsWebView.setDownloadListener(new MyAppsDownloads(this));',
                 '      final String myappsScript = MyAppsDownloads.readBrowserScript(this);',
                 '      if (myappsScript != null) {',
@@ -3362,6 +3817,7 @@ jobs:
                 '          @Override',
                 '          public void onPageLoaded(android.webkit.WebView view) {',
                 '            view.evaluateJavascript(myappsScript, null);',
+                '            android.webkit.CookieManager.getInstance().flush();',
                 '          }',
                 '        });',
                 '      }',
@@ -3441,12 +3897,55 @@ jobs:
                 '  }',
                 '',
                 '  public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {',
-                '    guard message.name == "myappsDownloads", let text = message.body as? String, let url = URL(string: text) else { return }',
-                '    let name = url.lastPathComponent.isEmpty ? "download" : url.lastPathComponent',
+                '    guard message.name == "myappsDownloads", let text = message.body as? String else { return }',
+                '    var link = text',
+                '    var requested = ""',
+                '    if let data = text.data(using: .utf8), let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {',
+                '      link = payload["url"] as? String ?? ""',
+                '      requested = payload["name"] as? String ?? ""',
+                '    }',
+                '    if link.hasPrefix("data:") {',
+                '      save(dataUrl: link, name: requested)',
+                '      return',
+                '    }',
+                '    guard let url = URL(string: link) else { return }',
+                '    let name = safeName(requested.isEmpty ? url.lastPathComponent : requested)',
                 '    show(title: "Downloading", message: name)',
                 '    let task = downloadSession.downloadTask(with: url)',
                 '    task.taskDescription = name',
                 '    task.resume()',
+                '  }',
+                '',
+                '  private func safeName(_ name: String) -> String {',
+                '    let cleaned = name.replacingOccurrences(of: "/", with: "_").trimmingCharacters(in: .whitespacesAndNewlines)',
+                '    return cleaned.isEmpty ? "download" : cleaned',
+                '  }',
+                '',
+                '  /** Saves a file the page built in the browser from its data: address. */',
+                '  private func save(dataUrl: String, name: String) {',
+                '    guard let comma = dataUrl.firstIndex(of: ",") else {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '      return',
+                '    }',
+                '    let meta = String(dataUrl[dataUrl.index(dataUrl.startIndex, offsetBy: 5)..<comma])',
+                '    let payload = String(dataUrl[dataUrl.index(after: comma)...])',
+                '    var bytes: Data? = nil',
+                '    if meta.hasSuffix(";base64") {',
+                '      bytes = Data(base64Encoded: payload)',
+                '    } else if let decoded = payload.removingPercentEncoding {',
+                '      bytes = decoded.data(using: .utf8)',
+                '    }',
+                '    guard let content = bytes, let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '      return',
+                '    }',
+                '    let fileName = safeName(name)',
+                '    do {',
+                '      try content.write(to: folder.appendingPathComponent(fileName), options: .atomic)',
+                '      finish(title: "Download complete", message: fileName + " is saved in the Files app.")',
+                '    } catch {',
+                '      finish(title: "Download failed", message: "The file could not be saved.")',
+                '    }',
                 '  }',
                 '',
                 '  private func show(title: String, message: String) {',
@@ -3708,7 +4207,8 @@ jobs:
           
             // A capability switched on for the app is asked for the first time the app
             // opens, so the selection is a real device prompt and not only a line in the
-            // manifest. It is asked once per install; a refusal is never repeated.
+            // manifest. It is asked once per build of the app; a permission that is
+            // already granted never shows a dialog again.
             var ASKED_KEY = 'myappsPermissionsAsked';
             // A new build of the app asks once more, so a permission that was refused (or
             // an app installed over an older build) is offered again on the update.
